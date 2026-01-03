@@ -1,41 +1,17 @@
 import torch
 import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
-from torch.nn.utils.rnn import pad_sequence
 import os
 
 from models.rrslm import RRSLM
-from configs.vocab import VOCAB_SIZE, CHAR_TO_ID
+from configs.vocab import VOCAB_SIZE
+from data.addition_dataset import AdditionDataset
+from data.collate import collate_batch
 
 
-# -------------------------
-# Dataset (Causal LM)
-# -------------------------
-
-class AdditionDataset(Dataset):
-    def __init__(self, path):
-        self.samples = []
-
-        with open(path, "r") as f:
-            for line_num, line in enumerate(f, 1):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    encoded = torch.tensor(
-                        [CHAR_TO_ID[c] for c in line],
-                        dtype=torch.long
-                    )
-                    self.samples.append(encoded)
-                except KeyError as e:
-                    print(f"Line {line_num}: Invalid character {e}")
-
-        print(f"Loaded {len(self.samples)} samples")
-
-        # Safety check
-        max_id = max(sample.max().item() for sample in self.samples)
-        print(f"Max token id: {max_id}")
-        assert max_id < VOCAB_SIZE, "Token id exceeds vocab size"
+class FilteredDataset(Dataset):
+    def __init__(self, samples):
+        self.samples = samples
 
     def __len__(self):
         return len(self.samples)
@@ -44,106 +20,143 @@ class AdditionDataset(Dataset):
         return self.samples[idx]
 
 
-# -------------------------
-# Collate (causal shift)
-# -------------------------
-
-def collate_batch(batch):
-    batch = pad_sequence(batch, batch_first=True, padding_value=0)
-
-    inputs = batch[:, :-1].contiguous()
-    targets = batch[:, 1:].contiguous()
-
-    # Padding → ignore index
-    targets = targets.masked_fill(targets == 0, -100)
-
-    return inputs, targets
+def filter_samples(dataset, max_digits, max_carries):
+    filtered = [
+        s for s in dataset.samples
+        if s["digits"] <= max_digits and s["carries"] <= max_carries
+    ]
+    print(f"  Filtered: {len(filtered)} samples (digits≤{max_digits}, carries≤{max_carries})")
+    return filtered
 
 
-# -------------------------
-# Training
-# -------------------------
+def count_parameters(model):
+    """Count total and trainable parameters."""
+    total = sum(p.numel() for p in model.parameters())
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    return total, trainable
+
 
 def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Device: {device}")
 
     dataset = AdditionDataset("data/addition.txt")
 
-    loader = DataLoader(
-        dataset,
-        batch_size=32,
-        shuffle=True,
-        collate_fn=collate_batch,
-    )
-
-    print(f"Creating model with vocab_size={VOCAB_SIZE}")
-
+    # Create model with latent refinement architecture
     model = RRSLM(
         vocab_size=VOCAB_SIZE,
-        d_model=64,
-        d_latent=64,
-        R=5
+        d_model=256,        # Embedding dimension (compact)
+        d_latent=256,       # Latent refinement dimension
+        R=5                 # Number of refinement iterations
     ).to(device)
+
+    # Count parameters
+    total_params, trainable_params = count_parameters(model)
+    print(f"\n{'='*50}")
+    print(f"Model Parameters:")
+    print(f"  Total: {total_params:,}")
+    print(f"  Trainable: {trainable_params:,}")
+    print(f"  Target: ≤800M (achievable with proper scaling)")
+    print(f"{'='*50}\n")
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
 
+    # Loss functions
+    token_loss_fn = nn.CrossEntropyLoss(ignore_index=-100, reduction="none")
+    carry_loss_fn = nn.BCEWithLogitsLoss(reduction="none")
+
     os.makedirs("checkpoints", exist_ok=True)
 
-    epochs = 20
+    # Curriculum learning: progressively harder tasks
+    curriculum = [
+        {"digits": 1, "carries": 0, "epochs": 3},
+        {"digits": 2, "carries": 0, "epochs": 3},
+        {"digits": 2, "carries": 1, "epochs": 4},
+        {"digits": 3, "carries": 2, "epochs": 5},
+    ]
+
     best_loss = float("inf")
 
-    eq_id = CHAR_TO_ID["="]
+    for stage, cfg in enumerate(curriculum):
+        print(f"\n{'='*50}")
+        print(f"Curriculum Stage {stage}: digits≤{cfg['digits']}, carries≤{cfg['carries']}")
+        print(f"{'='*50}")
 
-    for epoch in range(epochs):
-        model.train()
-        total_loss = 0.0
-        total_tokens = 0
+        stage_samples = filter_samples(
+            dataset,
+            max_digits=cfg["digits"],
+            max_carries=cfg["carries"]
+        )
 
-        for x, y in loader:
-            x, y = x.to(device), y.to(device)
-            logits = model(x)
+        if len(stage_samples) == 0:
+            print(f"  WARNING: No samples found for stage {stage}, skipping")
+            continue
 
-            # -------------------------
-            # Answer-only loss masking
-            # -------------------------
+        loader = DataLoader(
+            FilteredDataset(stage_samples),
+            batch_size=32,
+            shuffle=True,
+            collate_fn=collate_batch,
+        )
 
-            loss_mask = torch.zeros_like(y, dtype=torch.bool)
+        for epoch in range(cfg["epochs"]):
+            model.train()
+            total_loss = 0.0
+            total_refinement_steps = 0
+            num_batches = 0
 
-            for i in range(x.size(0)):
-                eq_pos = (x[i] == eq_id).nonzero(as_tuple=True)
-                if len(eq_pos[0]) == 0:
-                    continue
-                start = eq_pos[0][0].item()
-                loss_mask[i, start:] = True
+            for x, y, loss_mask, carry_tgt in loader:
+                x = x.to(device)
+                y = y.to(device)
+                loss_mask = loss_mask.to(device)
+                carry_tgt = carry_tgt.to(device)
 
-            loss_mask &= (y != -100)
+                # Forward pass with iterative latent refinement
+                logits, num_steps = model(x)
 
-            loss_flat = nn.functional.cross_entropy(
-                logits.view(-1, logits.size(-1)),
-                y.view(-1),
-                reduction="none"
-            )
+                # Token prediction loss
+                token_loss = token_loss_fn(
+                    logits.reshape(-1, logits.size(-1)),
+                    y.reshape(-1)
+                ).view_as(y)
 
-            loss = (loss_flat * loss_mask.view(-1)).sum()
-            denom = loss_mask.sum().clamp(min=1)
-            loss = loss / denom
+                # Apply loss mask: only compute loss where mask > 0
+                token_loss = (token_loss * loss_mask).sum() / loss_mask.sum().clamp_min(1)
 
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
+                # Carry prediction loss (using final refined latent)
+                carry_logits = model.get_carry_prediction(x)  # (B, T)
+                carry_mask = carry_tgt != -100
 
-            total_loss += loss.item() * denom.item()
-            total_tokens += denom.item()
+                carry_loss = carry_loss_fn(
+                    carry_logits[carry_mask],
+                    carry_tgt[carry_mask].float()
+                ).mean()
 
-        avg_loss = total_loss / total_tokens
-        print(f"Epoch {epoch+1}/{epochs} | loss {avg_loss:.4f}")
+                # Combined loss
+                loss = token_loss + 0.3 * carry_loss
 
-        if avg_loss < best_loss:
-            best_loss = avg_loss
-            torch.save(model.state_dict(), "checkpoints/addition_model.pt")
-            print(f"  → Saved best model (loss: {best_loss:.4f})")
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
 
-    print(f"Training complete. Best loss: {best_loss:.4f}")
+                total_loss += loss.item()
+                total_refinement_steps += num_steps  # num_steps is already scalar
+                num_batches += 1
+
+            avg_loss = total_loss / num_batches
+            avg_steps = total_refinement_steps / num_batches
+            print(f"Stage {stage} | Epoch {epoch+1}/{cfg['epochs']} | Loss: {avg_loss:.4f} | Refinement Steps: {avg_steps:.2f}")
+
+            if avg_loss < best_loss:
+                best_loss = avg_loss
+                torch.save(model.state_dict(), "checkpoints/addition_model.pt")
+                print(f"  ✓ Saved best model (loss: {best_loss:.4f})")
+
+    print(f"\n{'='*50}")
+    print(f"Training complete!")
+    print(f"  Final best loss: {best_loss:.4f}")
+    print(f"  Model saved to: checkpoints/addition_model.pt")
+    print(f"{'='*50}\n")
 
 
 if __name__ == "__main__":
